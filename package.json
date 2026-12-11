@@ -8,7 +8,7 @@
     "src"
   ],
   "devDependencies": {
-    "@paulmillr/jsbt": "0.7.2",
+    "@paulmillr/jsbt": "0.7.3",
     "@types/node": "26.6.6",
     "bismar": "0.1.9",
     "npm-check-updates": "23.1.1",

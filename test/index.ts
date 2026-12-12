@@ -23,14 +23,17 @@ async function run() {
     import('./keccak.test.ts'),
     import('./async.test.ts'),
   ]);
+
   const [{ test: kdf }, { executeKDFTests }, { test: clone }, { test: info }, { test: webcrypto }] =
-    await Promise.all([
-      import('./kdf.test.ts'),
-      import('./generator.ts'),
-      import('./clone.test.ts'),
-      import('./info.test.ts'),
-      import('./webcrypto.test.ts'),
-    ]);
+   await Promise.all([
+    import('./kdf.test.ts'),
+    import('./generator.ts'),
+    import('./clone.test.ts'),
+    import('./info.test.ts'),
+    import('./webcrypto.test.ts'),
+    import('./shake-state.test.ts'),
+  ]);
+
   // These modules register suites through top-level side effects. Their order must be stable when
   // jsbt replays this entrypoint in workers, so don't load them concurrently with Promise.all().
   await import('./eskdf.test.ts');

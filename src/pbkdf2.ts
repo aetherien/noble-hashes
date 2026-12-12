@@ -6,47 +6,41 @@ import { hmac } from './hmac.ts';
 // prettier-ignore
 import {
   ahash, anumber,
-  asyncLoop, checkOpts, clean, createView, kdfInputToBytes,
+  asyncLoop, checkOpts, _checkOutputLength, clean, createView, kdfInputToBytes,
   type CHash,
   type Hash,
-  type KDFInput,
-  type TArg,
-  type TRet
+  type KDFInput
 } from './utils.ts';
 
 /**
  * PBKDF2 options:
  * * c: iterations, should probably be higher than 100_000
- * * dkLen: desired length of derived key in bytes, must be `>= 1` per RFC 8018 §5.2
+ * * dkLen: desired length of derived key in bytes, from 1 to 2^29 - 1
  * * asyncTick: max time in ms for which async function can block execution
  */
 export type Pbkdf2Opt = {
   /** Iteration count. Higher values increase CPU cost. */
   c: number;
-  /** Desired derived key length in bytes, must be `>= 1` per RFC 8018 §5.2. */
+  /** Desired derived key length in bytes, from 1 to 2^29 - 1, subject to the RFC limit. */
   dkLen?: number;
   /** Max scheduler block time in milliseconds for the async variant. */
   asyncTick?: number;
 };
 // Common validation and per-call state setup for sync/async functions.
-function pbkdf2Init(
-  hash: TArg<CHash>,
-  _password: TArg<KDFInput>,
-  _salt: TArg<KDFInput>,
-  _opts: Pbkdf2Opt
-) {
+function pbkdf2Init(hash: CHash, _password: KDFInput, _salt: KDFInput, _opts: Pbkdf2Opt) {
   ahash(hash);
-  const opts = checkOpts({ dkLen: 32, asyncTick: 10 }, _opts);
+  const opts = checkOpts({ dkLen: 32, asyncTick: 10 }, _opts, 'opts', ['c']);
   const { c, dkLen, asyncTick } = opts;
   anumber(c, 'c');
   anumber(dkLen, 'dkLen');
   anumber(asyncTick, 'asyncTick');
   if (c < 1) throw new Error('"c" (iterations) must be >= 1');
   // RFC 8018 §5.2 defines `dkLen` as "a positive integer".
-  if (dkLen < 1) throw new Error('"dkLen" must be >= 1');
+  if (dkLen < 1) throw new RangeError('"dkLen" must be >= 1');
   // RFC 8018 §5.2 step 1 requires rejecting oversize `dkLen`
   // before allocating the destination buffer.
-  if (dkLen > (2 ** 32 - 1) * hash.outputLen) throw new Error('derived key too long');
+  if (dkLen > (2 ** 32 - 1) * hash.outputLen) throw new RangeError('derived key too long');
+  _checkOutputLength(dkLen, 'dkLen');
   const p = kdfInputToBytes(_password, 'password');
   try {
     const s = kdfInputToBytes(_salt, 'salt');
@@ -69,12 +63,7 @@ function pbkdf2Init(
 
 // Per-call PRF driver writes U1 into both `u` and `Ti`, then later digests into `u`;
 // shared by the sync and async variants.
-function pbkdf2Engine(
-  iHash: TArg<Hash<any>>,
-  oHash: TArg<Hash<any>>,
-  salt: TArg<Uint8Array>,
-  u: TArg<Uint8Array>
-) {
+function pbkdf2Engine(iHash: Hash<any>, oHash: Hash<any>, salt: Uint8Array, u: Uint8Array) {
   const counter = new Uint8Array(4);
   const view = createView(counter);
   // Full clones retain tree/config state; absorb salt before async yields without cloning input.
@@ -85,21 +74,21 @@ function pbkdf2Engine(
   const iClone = iHash._cloneInto; // Capture before mixed feedback can materialize state tuples.
   const oClone = oHash._cloneInto;
   return {
-    u1: (ti: number, Ti: TArg<Uint8Array>) => {
+    u1: (ti: number, Ti: Uint8Array) => {
       view.setInt32(0, ti, false);
       salted._cloneInto(work).update(counter).digestInto(u);
       oHash._cloneInto(work).update(u).digestInto(u);
       Ti.set(u.subarray(0, Ti.length));
     },
     // Whole `F` inner loop for the sync variant: one optimized function owns the hot loop.
-    rounds: (c: number, Ti: TArg<Uint8Array>) => {
+    rounds: (c: number, Ti: Uint8Array) => {
       for (let ui = 1; ui < c; ui++) {
         iClone.call(iHash, work).update(u).digestInto(u);
         oClone.call(oHash, work).update(u).digestInto(u);
         for (let i = 0; i < Ti.length; i++) Ti[i] ^= u[i];
       }
     },
-    output: (DK: TArg<Uint8Array>): TRet<Uint8Array> => {
+    output: (DK: Uint8Array): Uint8Array<ArrayBuffer> => {
       // Keyed templates and derived worker states are secret material.
       iHash.destroy();
       oHash.destroy();
@@ -108,7 +97,7 @@ function pbkdf2Engine(
       // Shared sync/async cleanup point: wipe transient PRF state
       // while preserving the derived key buffer.
       clean(u);
-      return DK as TRet<Uint8Array>;
+      return DK as Uint8Array<ArrayBuffer>;
     },
   };
 }
@@ -132,11 +121,11 @@ function pbkdf2Engine(
  * ```
  */
 export function pbkdf2(
-  hash: TArg<CHash>,
-  password: TArg<KDFInput>,
-  salt: TArg<KDFInput>,
+  hash: CHash,
+  password: KDFInput,
+  salt: KDFInput,
   opts: Pbkdf2Opt
-): TRet<Uint8Array> {
+): Uint8Array<ArrayBuffer> {
   const { c, dkLen, DK, outputLen, eng } = pbkdf2Init(hash, password, salt, opts);
   // DK = T1 + T2 + ⋯ + Tdklen/hlen
   for (let ti = 1, pos = 0; pos < dkLen; ti++, pos += outputLen) {
@@ -185,11 +174,11 @@ export function pbkdf2(
  * ```
  */
 export async function pbkdf2Async(
-  hash: TArg<CHash>,
-  password: TArg<KDFInput>,
-  salt: TArg<KDFInput>,
+  hash: CHash,
+  password: KDFInput,
+  salt: KDFInput,
   opts: Pbkdf2Opt
-): Promise<TRet<Uint8Array>> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const { c, dkLen, asyncTick, DK, outputLen, eng } = pbkdf2Init(hash, password, salt, opts);
   // Reuse normal state destruction, then wipe the incomplete output if a host yield aborts.
   const abort = () => {

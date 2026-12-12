@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { _KangarooTwelve, _KeccakPRG, _ParallelHash } from '../src/sha3-addons.ts';
+import { _KangarooTwelve, _KeccakPRG, _KMAC, _ParallelHash } from '../src/sha3-addons.ts';
 import { bytesToHex, concatBytes, hexToBytes, swap32IfBE, u32, utf8ToBytes } from '../src/utils.ts';
 import { PLATFORMS } from './platform.ts';
 import { jsonGZ, pattern, TYPE_TEST } from './utils.ts';
@@ -20,6 +20,77 @@ import {
 const _dirname = dirname(fileURLToPath(import.meta.url));
 const isBun = !!process.versions.bun;
 const EMPTY = Uint8Array.of();
+
+const U64_MASK = (1n << 64n) - 1n;
+const KECCAK_IOTA = [
+  0x0000000000000001n,
+  0x0000000000008082n,
+  0x800000000000808an,
+  0x8000000080008000n,
+  0x000000000000808bn,
+  0x0000000080000001n,
+  0x8000000080008081n,
+  0x8000000000008009n,
+  0x000000000000008an,
+  0x0000000000000088n,
+  0x0000000080008009n,
+  0x000000008000000an,
+  0x000000008000808bn,
+  0x800000000000008bn,
+  0x8000000000008089n,
+  0x8000000000008003n,
+  0x8000000000008002n,
+  0x8000000000000080n,
+  0x000000000000800an,
+  0x800000008000000an,
+  0x8000000080008081n,
+  0x8000000000008080n,
+  0x0000000080000001n,
+  0x8000000080008008n,
+] as const;
+// Indexed as x + 5*y, matching the lane order in FIPS 202 section 3.2.
+const KECCAK_RHO = [
+  0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
+] as const;
+
+// Deliberately independent from src/sha3.ts: BigInt lanes and direct x/y transforms
+// make this a compact specification reference for the generated split-u32 permutation.
+function keccakPReference(state: Uint32Array, rounds: number): Uint32Array {
+  const a = Array.from(
+    { length: 25 },
+    (_, i) => BigInt(state[2 * i]) | (BigInt(state[2 * i + 1]) << 32n)
+  );
+  const rotl = (v: bigint, shift: number) =>
+    shift === 0 ? v : ((v << BigInt(shift)) | (v >> BigInt(64 - shift))) & U64_MASK;
+  for (let round = 24 - rounds; round < 24; round++) {
+    const c = Array.from(
+      { length: 5 },
+      (_, x) => a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]
+    );
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 5; x++) a[x + 5 * y] ^= c[(x + 4) % 5] ^ rotl(c[(x + 1) % 5], 1);
+    }
+    const b = new Array<bigint>(25);
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 5; x++) {
+        b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl(a[x + 5 * y], KECCAK_RHO[x + 5 * y]);
+      }
+    }
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 5; x++) {
+        const i = x + 5 * y;
+        a[i] = b[i] ^ (~b[((x + 1) % 5) + 5 * y] & b[((x + 2) % 5) + 5 * y]);
+      }
+    }
+    a[0] ^= KECCAK_IOTA[round];
+  }
+  const out = new Uint32Array(50);
+  for (let i = 0; i < 25; i++) {
+    out[2 * i] = Number(a[i] & 0xffffffffn);
+    out[2 * i + 1] = Number((a[i] >> 32n) & 0xffffffffn);
+  }
+  return out;
+}
 
 function getVectors(name) {
   const vectors = readFileSync(`${_dirname}/vectors/${name}.txt`, 'utf8').split('\n\n');
@@ -205,6 +276,33 @@ export function test(variant: string, platform: any, { describe, it } = BT) {
       }
     });
 
+    it('KMAC prefix cache ignores Object.prototype pollution', async () => {
+      // Load a fresh module so neither cache rate has been initialized by an earlier test.
+      const ext = import.meta.url.endsWith('.ts') ? 'ts' : 'js';
+      const url = new URL(`../src/sha3-addons.${ext}`, import.meta.url);
+      url.searchParams.set('kmac-prefix-cache-test', variant);
+      const fresh = await import(url.href);
+      const key = pattern(32);
+      const msg = pattern(17);
+      const expected128 = fresh.kmac128(key, msg, { personalization: EMPTY });
+      const expected256 = fresh.kmac256(key, msg, { personalization: EMPTY });
+      const previous168 = Object.getOwnPropertyDescriptor(Object.prototype, '168');
+      const previous136 = Object.getOwnPropertyDescriptor(Object.prototype, '136');
+      Object.defineProperties(Object.prototype, {
+        168: { configurable: true, value: new Uint32Array(50) },
+        136: { configurable: true, value: new Uint32Array(50) },
+      });
+      try {
+        eql(fresh.kmac128(key, msg), expected128);
+        eql(fresh.kmac256(key, msg), expected256);
+      } finally {
+        if (previous168 === undefined) delete (Object.prototype as any)[168];
+        else Object.defineProperty(Object.prototype, '168', previous168);
+        if (previous136 === undefined) delete (Object.prototype as any)[136];
+        else Object.defineProperty(Object.prototype, '136', previous136);
+      }
+    });
+
     it('tuplehash', () => {
       for (let i = 0; i < TUPLE_VECTORS.length; i++) {
         const v = TUPLE_VECTORS[i];
@@ -231,6 +329,30 @@ export function test(variant: string, platform: any, { describe, it } = BT) {
       }
     });
 
+    it('kmac / tuplehash / parallelhash defaults ignore Object.prototype options', () => {
+      const msg = utf8ToBytes('test');
+      const run = () => [kmac128(msg, msg), tuplehash128([msg]), parallelhash128(msg)];
+      const expected = run();
+      for (const [name, value] of [
+        ['blockLen', 12],
+        ['personalization', utf8ToBytes('evil')],
+      ] as const) {
+        const previous = Object.getOwnPropertyDescriptor(Object.prototype, name);
+        Object.defineProperty(Object.prototype, name, {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value,
+        });
+        try {
+          eql(run(), expected, name);
+        } finally {
+          if (previous === undefined) delete (Object.prototype as any)[name];
+          else Object.defineProperty(Object.prototype, name, previous);
+        }
+      }
+    });
+
     it('keccakprg', () => {
       // Generated from test cases of KeccakPRG in XKCP
       const PRG_VECTORS = jsonGZ('vectors/sha3-addon-keccak-prg.json.gz');
@@ -254,6 +376,82 @@ export function test(variant: string, platform: any, { describe, it } = BT) {
       }
     });
 
+    it('Keccak-family constructors accept caller-managed output lengths', () => {
+      const dkLen = 2 ** 29;
+      const opts = { dkLen };
+      for (const hash of [
+        shake128,
+        shake256,
+        cshake128,
+        cshake256,
+        kt128,
+        kt256,
+        turboshake128,
+        turboshake256,
+        parallelhash128,
+        parallelhash256,
+        parallelhash128xof,
+        parallelhash256xof,
+      ]) {
+        throws(() => hash(EMPTY, opts), /fewer than 2\^29 bytes/);
+        const instance = hash.create(opts);
+        eql(instance.outputLen, dkLen);
+        instance.destroy();
+      }
+      for (const mac of [kmac128, kmac256, kmac128xof, kmac256xof]) {
+        const key = Uint8Array.of(1);
+        throws(() => mac(key, EMPTY, opts), /fewer than 2\^29 bytes/);
+        const instance = mac.create(key, opts);
+        eql(instance.outputLen, dkLen);
+        instance.destroy();
+      }
+      for (const hash of [tuplehash128, tuplehash256])
+        throws(() => hash([EMPTY], opts), /fewer than 2\^29 bytes/);
+      const hash = shake128.create(opts).update(Uint8Array.of(1));
+      throws(() => hash.xof(dkLen), /fewer than 2\^29 bytes/);
+      eql(hash.xofInto(new Uint8Array(32)), shake128(Uint8Array.of(1), { dkLen: 32 }));
+      hash.destroy();
+    });
+
+    it('one-shot helpers reject an unusable dkLen before absorbing the message', () => {
+      // A non-bytes message would make update() throw TypeError; RangeError proves the output
+      // length was checked first, so a huge message is never hashed just to fail afterwards.
+      const opts = { dkLen: 2 ** 29 };
+      const bad = 'not bytes' as any;
+      for (const hash of [shake128, shake256, cshake128, kt128, turboshake128, parallelhash128])
+        throws(() => hash(bad, opts), RangeError);
+      for (const mac of [kmac128, kmac256xof])
+        throws(() => mac(Uint8Array.of(1), bad, opts), RangeError);
+      for (const hash of [tuplehash128, tuplehash256])
+        throws(() => hash([EMPTY, bad], opts), RangeError);
+    });
+
+    it('KMAC destroys its one-shot state when update fails', () => {
+      const descriptor = Object.getOwnPropertyDescriptor(_KMAC.prototype, 'destroy');
+      const destroy = _KMAC.prototype.destroy;
+      let wiped = false;
+      _KMAC.prototype.destroy = function () {
+        destroy.call(this);
+        wiped = this.state.every((byte) => byte === 0);
+      };
+      try {
+        throws(() => kmac128(Uint8Array.of(1), null), /Uint8Array/);
+        eql(wiped, true);
+      } finally {
+        if (descriptor) Object.defineProperty(_KMAC.prototype, 'destroy', descriptor);
+        else Reflect.deleteProperty(_KMAC.prototype, 'destroy');
+      }
+    });
+
+    it('keccakprg randomBytes uses the shared allocation limit', () => {
+      const prg = keccakprg();
+      prg.addEntropy(Uint8Array.of(1));
+      throws(() => prg.randomBytes(2 ** 29), /fewer than 2\^29 bytes/);
+      const copy = prg.clone();
+      eql(prg.randomBytes(65537), copy.xofInto(new Uint8Array(65537)));
+      prg.destroy();
+      copy.destroy();
+    });
     it('keccakprg invalid usage', () => {
       throws(() => keccakprg(5));
       throws(() => keccakprg(1605));
@@ -363,9 +561,25 @@ export function test(variant: string, platform: any, { describe, it } = BT) {
       eql(reused.randomBytes(16), expected.randomBytes(16));
     });
 
-    it('keccakP: rounds', () => {
-      throws(() => keccakP(new Uint32Array(50), 0));
-      throws(() => keccakP(new Uint32Array(50), 25));
+    it('keccakP: validates state and rounds', () => {
+      for (const state of [new Uint32Array(49), new Uint32Array(51), new Int32Array(50), []])
+        throws(() => keccakP(state as Uint32Array));
+      for (const rounds of [-1, 0, 1.5, 25, Number.NaN, Number.POSITIVE_INFINITY])
+        throws(() => keccakP(new Uint32Array(50), rounds));
+    });
+
+    it('keccakP: generated schedule matches independent reference for every round count', () => {
+      for (let rounds = 1; rounds <= 24; rounds++) {
+        for (let sample = 0; sample < 3; sample++) {
+          const state = Uint32Array.from(
+            { length: 50 },
+            (_, i) => Math.imul(i + 1 + sample * 53, 0x9e3779b1 ^ rounds) >>> 0
+          );
+          const expected = keccakPReference(state, rounds);
+          keccakP(state, rounds);
+          eql(state, expected, `rounds=${rounds} sample=${sample}`);
+        }
+      }
     });
 
     it('Keccak padding matches byte-level pad10*1 reference', () => {

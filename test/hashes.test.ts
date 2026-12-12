@@ -518,25 +518,16 @@ function init(variant = 'noble', platform = DEFAULT_PLATFORM, { describe, it } =
       it('digestInto matches fixed output contract', () => {
         const msg = utf8ToBytes('abc');
         const exp = hash.fn(msg);
-        throws(
-          () =>
-            hash
-              .obj()
-              .update(msg)
-              .digestInto(new Uint8Array(exp.length - 1)),
-          RangeError
-        );
-        throws(
-          () =>
-            hash
-              .obj()
-              .update(msg)
-              .digestInto('bad' as any),
-          TypeError
-        );
+        const instance = hash.obj().update(msg);
+        throws(() => instance.digestInto(new Uint8Array(exp.length - 1)), RangeError);
+        throws(() => instance.digestInto('bad' as any), TypeError);
         const exact = new Uint8Array(exp.length).fill(0xaa);
-        eql(hash.obj().update(msg).digestInto(exact), undefined);
+        eql(instance.digestInto(exact), undefined);
         eql(exact, exp);
+        throws(() => instance.update(msg));
+        throws(() => instance.digestInto(exact));
+        throws(() => instance.digest());
+        instance.destroy();
         const oversized = new Uint8Array(exp.length + 1).fill(0xaa);
         eql(hash.obj().update(msg).digestInto(oversized), undefined);
         eql(oversized.subarray(0, exp.length), exp);
@@ -547,10 +538,22 @@ function init(variant = 'noble', platform = DEFAULT_PLATFORM, { describe, it } =
           const msg = utf8ToBytes('abc');
           const tmp = hash.obj();
           if (tmp.canXOF) {
-            const exp = hash.obj().update(msg).xof(73);
-            const out = new Uint8Array(73).fill(0xaa);
-            hash.obj().update(msg).xofInto(out);
-            eql(out, exp);
+            const length = tmp.blockLen + 3;
+            const exp = hash.obj().update(msg).xof(length);
+            tmp.update(msg);
+            tmp.xof(0);
+            throws(() => tmp.update(msg));
+            throws(() => tmp.digest());
+            throws(() => tmp.digestInto(new Uint8Array(tmp.outputLen)));
+            eql(tmp.xof(1), exp.subarray(0, 1));
+            const copy = tmp.clone();
+            const out = new Uint8Array(length - 1).fill(0xaa);
+            tmp.xofInto(out);
+            eql(out, exp.subarray(1));
+            tmp.destroy();
+            throws(() => tmp.xof(0));
+            eql(copy.xof(out.length), out);
+            copy.destroy();
             return;
           }
           throws(() =>
@@ -648,20 +651,16 @@ describe('sha512/t IV derivation (FIPS 180-4 5.3.6)', () => {
   // Pins the hardcoded T224_IV / T256_IV tables in sha2.ts to their spec derivation:
   // SHA-512 with IV xored by 0xa5a5..a5 hashes the name string, producing the variant IV.
   it('T224_IV / T256_IV match derivation from SHA512_IV', () => {
-    // prettier-ignore
-    const FIELDS = [
-      'Ah', 'Al', 'Bh', 'Bl', 'Ch', 'Cl', 'Dh', 'Dl',
-      'Eh', 'El', 'Fh', 'Fl', 'Gh', 'Gl', 'Hh', 'Hl',
-    ];
+    // `S` is the internal chaining state: sixteen u32 halves (Ah, Al, ..., Hh, Hl).
     const deriveIV = (name: string): Uint8Array => {
       const h = new _SHA512() as any;
-      for (const f of FIELDS) h[f] = (h[f] ^ 0xa5a5a5a5) | 0;
+      for (let i = 0; i < 16; i++) h.S[i] ^= 0xa5a5a5a5;
       return h.update(utf8ToBytes(name)).digest(); // 64 bytes: derived IV, big-endian
     };
     const withIV = (iv: Uint8Array) => {
       const h = new _SHA512() as any;
       const view = createView(iv);
-      FIELDS.forEach((f, i) => (h[f] = view.getUint32(4 * i) | 0));
+      for (let i = 0; i < 16; i++) h.S[i] = view.getUint32(4 * i);
       return h;
     };
     const cases: [string, (msg: Uint8Array) => Uint8Array, number][] = [

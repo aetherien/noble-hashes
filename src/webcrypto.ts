@@ -9,8 +9,6 @@ import {
   kdfInputToBytes,
   type CHash,
   type KDFInput,
-  type TArg,
-  type TRet,
 } from './utils.ts';
 
 function _subtle(): typeof crypto.subtle {
@@ -27,7 +25,7 @@ export type WebHash = {
    * @param msg - message bytes to hash
    * @returns Promise resolving to digest bytes.
    */
-  (msg: TArg<Uint8Array>): Promise<TRet<Uint8Array>>;
+  (msg: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
   /** WebCrypto algorithm name passed to `crypto.subtle`. */
   webCryptoName: string;
   /** Digest size in bytes. */
@@ -36,11 +34,11 @@ export type WebHash = {
   blockLen: number;
 };
 
-function createWebHash(name: string, blockLen: number, outputLen: number): TRet<WebHash> {
-  const hashC: any = async (msg: TArg<Uint8Array>): Promise<TRet<Uint8Array>> => {
+function createWebHash(name: string, blockLen: number, outputLen: number): WebHash {
+  const hashC: any = async (msg: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
     abytes(msg);
     const crypto = _subtle();
-    return new Uint8Array(await crypto.digest(name, msg as BufferSource)) as TRet<Uint8Array>;
+    return new Uint8Array(await crypto.digest(name, msg as BufferSource));
   };
   hashC.webCryptoName = name; // make sure it won't interfere with function name
   hashC.outputLen = outputLen;
@@ -52,12 +50,12 @@ function createWebHash(name: string, blockLen: number, outputLen: number): TRet<
   };
   // Later WebCrypto HMAC/HKDF/PBKDF2 calls read descriptor metadata directly, so freezing prevents
   // callers from retargeting a `sha256` wrapper into a different backend digest by mutation.
-  return Object.freeze(hashC) as TRet<WebHash>;
+  return Object.freeze(hashC) as WebHash;
 }
 
-function ahashWeb(hash: TArg<WebHash>): string {
-  ahash(hash as unknown as TArg<CHash>);
-  const name = hash.webCryptoName;
+function ahashWeb(hash: WebHash): string {
+  ahash(hash as unknown as CHash);
+  const name = Object.prototype.hasOwnProperty.call(hash, 'webCryptoName') && hash.webCryptoName;
   if (typeof name !== 'string') throw new Error('non-web hash');
   return name;
 }
@@ -75,7 +73,7 @@ function ahashWeb(hash: TArg<WebHash>): string {
  * await sha256(new Uint8Array([97, 98, 99]));
  * ```
  */
-export const sha256: TRet<WebHash> = /* @__PURE__ */ createWebHash('SHA-256', 64, 32);
+export const sha256: WebHash = /* @__PURE__ */ createWebHash('SHA-256', 64, 32);
 /**
  * WebCrypto SHA2-384 hash function from RFC 6234.
  * @param msg - message bytes to hash
@@ -86,7 +84,7 @@ export const sha256: TRet<WebHash> = /* @__PURE__ */ createWebHash('SHA-256', 64
  * await sha384(new Uint8Array([97, 98, 99]));
  * ```
  */
-export const sha384: TRet<WebHash> = /* @__PURE__ */ createWebHash('SHA-384', 128, 48);
+export const sha384: WebHash = /* @__PURE__ */ createWebHash('SHA-384', 128, 48);
 /**
  * WebCrypto SHA2-512 hash function from RFC 6234.
  * @param msg - message bytes to hash
@@ -97,16 +95,12 @@ export const sha384: TRet<WebHash> = /* @__PURE__ */ createWebHash('SHA-384', 12
  * await sha512(new Uint8Array([97, 98, 99]));
  * ```
  */
-export const sha512: TRet<WebHash> = /* @__PURE__ */ createWebHash('SHA-512', 128, 64);
+export const sha512: WebHash = /* @__PURE__ */ createWebHash('SHA-512', 128, 64);
 
 /** WebCrypto HMAC function type. See {@link hmac} for usage. */
 type WebHmacFn = {
-  (
-    hash: TArg<WebHash>,
-    key: TArg<Uint8Array>,
-    message: TArg<Uint8Array>
-  ): Promise<TRet<Uint8Array>>;
-  create(hash: TArg<WebHash>, key: TArg<Uint8Array>): any;
+  (hash: WebHash, key: Uint8Array, message: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
+  create(hash: WebHash, key: Uint8Array): any;
 };
 /**
  * WebCrypto HMAC: RFC2104 message authentication code.
@@ -125,12 +119,12 @@ type WebHmacFn = {
  * const mac = await hmac(sha256, key, message);
  * ```
  */
-export const hmac: TRet<WebHmacFn> = /* @__PURE__ */ (() => {
+export const hmac: WebHmacFn = /* @__PURE__ */ (() => {
   const hmac_ = async (
-    hash: TArg<WebHash>,
-    key: TArg<Uint8Array>,
-    message: TArg<Uint8Array>
-  ): Promise<TRet<Uint8Array>> => {
+    hash: WebHash,
+    key: Uint8Array,
+    message: Uint8Array
+  ): Promise<Uint8Array<ArrayBuffer>> => {
     const crypto = _subtle();
     abytes(key, undefined, 'key');
     abytes(message, undefined, 'message');
@@ -139,26 +133,26 @@ export const hmac: TRet<WebHmacFn> = /* @__PURE__ */ (() => {
     // importKey() resolves. Keep the wrapper's inputs stable across that await.
     const _message = copyBytes(message);
     try {
-      // WebCrypto keys can't be zeroized
+      // WebCrypto keys can't be zeroized.
+      // Explicit length: some runtimes read `length` from an inherited Object.prototype
+      // property even when it is an own `undefined`. Empty keys are rejected either way.
       // prettier-ignore
       const wkey = await crypto.importKey(
         'raw',
         key as BufferSource,
-        { name: 'HMAC', hash: hashName },
+        { name: 'HMAC', hash: hashName, length: key.length * 8 },
         false,
         ['sign']
       );
-      return new Uint8Array(
-        await crypto.sign('HMAC', wkey, _message as BufferSource)
-      ) as TRet<Uint8Array>;
+      return new Uint8Array(await crypto.sign('HMAC', wkey, _message));
     } finally {
       clean(_message);
     }
   };
-  hmac_.create = (_hash: TArg<WebHash>, _key: TArg<Uint8Array>) => {
+  hmac_.create = (_hash: WebHash, _key: Uint8Array) => {
     throw new Error('not implemented');
   };
-  return hmac_ as TRet<WebHmacFn>;
+  return hmac_;
 })();
 
 /**
@@ -185,12 +179,12 @@ export const hmac: TRet<WebHmacFn> = /* @__PURE__ */ (() => {
  * ```
  */
 export async function hkdf(
-  hash: TArg<WebHash>,
-  ikm: TArg<Uint8Array>,
-  salt: TArg<Uint8Array | undefined>,
-  info: TArg<Uint8Array | undefined>,
+  hash: WebHash,
+  ikm: Uint8Array,
+  salt: Uint8Array | undefined,
+  info: Uint8Array | undefined,
   length: number
-): Promise<TRet<Uint8Array>> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const crypto = _subtle();
   const hashName = ahashWeb(hash);
   const hashOutputLen = hash.outputLen;
@@ -210,7 +204,7 @@ export async function hkdf(
       clean(out);
       throw new Error('WebCrypto returned an invalid derived key length');
     }
-    return out as TRet<Uint8Array>;
+    return out;
   } finally {
     clean(_salt, _info);
   }
@@ -238,14 +232,14 @@ export async function hkdf(
  * ```
  */
 export async function pbkdf2(
-  hash: TArg<WebHash>,
-  password: TArg<KDFInput>,
-  salt: TArg<KDFInput>,
+  hash: WebHash,
+  password: KDFInput,
+  salt: KDFInput,
   opts: Pbkdf2Opt
-): Promise<TRet<Uint8Array>> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const crypto = _subtle();
   const hashName = ahashWeb(hash);
-  const _opts = checkOpts({ dkLen: 32 }, opts);
+  const _opts = checkOpts({ dkLen: 32 }, opts, 'opts', ['c']);
   const { c, dkLen } = _opts;
   anumber(c, 'c');
   anumber(dkLen, 'dkLen');
@@ -253,10 +247,10 @@ export async function pbkdf2(
   // the process on larger values instead of returning a rejected promise.
   if (c > 0x7fffffff) throw new Error('"c" exceeds WebCrypto backend limit');
   // RFC 8018 §5.2 defines dkLen as a positive integer.
-  if (dkLen < 1) throw new Error('"dkLen" must be >= 1');
+  if (dkLen < 1) throw new RangeError('"dkLen" must be >= 1');
   // SubtleCrypto.deriveBits() accepts an unsigned-long bit count. Byte lengths at or above
   // 2^29 would wrap after multiplication by eight instead of requesting the intended length.
-  if (dkLen >= 2 ** 29) throw new Error('derived key too long');
+  if (dkLen >= 2 ** 29) throw new RangeError('derived key too long');
   const _password = kdfInputToBytes(password, 'password');
   try {
     const saltBytes = kdfInputToBytes(salt, 'salt');
@@ -273,7 +267,7 @@ export async function pbkdf2(
         clean(out);
         throw new Error('WebCrypto returned an invalid derived key length');
       }
-      return out as TRet<Uint8Array>;
+      return out;
     } finally {
       clean(_salt);
     }

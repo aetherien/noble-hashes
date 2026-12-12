@@ -1,7 +1,7 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql } from 'node:assert';
 import { pathToFileURL } from 'node:url';
-import { concatBytes, hexToBytes, utf8ToBytes } from '../src/utils.ts';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '../src/utils.ts';
 import { PLATFORMS } from './platform.ts';
 import { jsonGZ } from './utils.ts';
 
@@ -28,6 +28,17 @@ const loadACVP = (name, gzip = true) => {
     groups.push(group);
   }
   return groups;
+};
+
+// SHAKE squeezes low bits first. The pinned SHAKE-1.0 vectors store them in place,
+// while the SP 800-185 vectors left-align the same bits in their last output byte.
+const prefix = (bytes: Uint8Array, bits: number, leftAligned = false) => {
+  const tail = bits % 8;
+  if (!tail) return bytes.subarray(0, bits / 8);
+  const out = bytes.slice(0, Math.ceil(bits / 8));
+  const i = out.length - 1;
+  out[i] = leftAligned ? out[i] >>> (8 - tail) : out[i] & ((1 << tail) - 1);
+  return out;
 };
 
 const MC = {
@@ -173,10 +184,11 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
     // sha3
     'SHA3-224': { lib: sha3_224, vector: 'SHA3-224-2.0', MC: MC.sha3 },
     'SHA3-256': { lib: sha3_256, vector: 'SHA3-256-2.0', MC: MC.sha3 },
-    'SHAKE-128': { lib: shake128, vector: 'SHAKE-128-1.0', MC: MC.shake },
-    'SHAKE-256': { lib: shake256, vector: 'SHAKE-256-1.0', MC: MC.shake },
-    'cSHAKE-128': { lib: cshake128, vector: 'cSHAKE-128-1.0' },
-    'cSHAKE-256': { lib: cshake256, vector: 'cSHAKE-256-1.0' },
+    // `stream`: a bit-length output is a prefix of the same XOF stream.
+    'SHAKE-128': { lib: shake128, vector: 'SHAKE-128-1.0', MC: MC.shake, stream: true },
+    'SHAKE-256': { lib: shake256, vector: 'SHAKE-256-1.0', MC: MC.shake, stream: true },
+    'cSHAKE-128': { lib: cshake128, vector: 'cSHAKE-128-1.0', stream: true },
+    'cSHAKE-256': { lib: cshake256, vector: 'cSHAKE-256-1.0', stream: true },
 
     'ParallelHash-128': {
       lib: parallelhash128,
@@ -226,24 +238,36 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
 
   describe(`ACVP${isSlow ? ' slow' : ''} (${variant})`, () => {
     for (const name in HASHES) {
-      const { lib, xof, vector, MC } = HASHES[name];
+      const { lib, xof, vector, MC, stream } = HASHES[name];
       // Optional SHA3 addon entrypoints are not available on every platform.
       if (!lib) continue;
       it(name, () => {
         const groups = loadACVP(vector);
-        if (groups.some(({ info }) => info.ip.xof && !xof)) return;
+        // Count executed vectors: every skip below is silent, so an all-skipped loop must fail.
+        let ran = 0;
+        const check = (actual, expected) => {
+          eql(actual, expected);
+          ran++;
+        };
         for (const { info, tests } of groups) {
-          if (info.ip.outLenIncrement && info.ip.outLenIncrement % 8) continue;
+          // Optional XOF entrypoints are not available on every platform.
+          if (info.ip.xof && !xof) continue;
           // Normal CI covers ordinary vectors; the scheduled slow suite covers only LDT.
           if ((info.ip.testType === 'LDT') !== isSlow) continue;
+          // Do not skip whole groups by `outLenIncrement`: groups with bit-granular increments
+          // still hold byte-aligned vectors, and those are filtered per test below.
+          const isStream = !!(stream || info.ip.xof);
           for (const t of tests) {
             if (t.ip.len % 8) continue; // we don't support less than bit input
-            if (t.ip.outLen && t.ip.outLen % 8) continue; // same goes for output length
+            // Bit-length output: fixed-length modes encode L, so only an XOF prefix stream can be
+            // checked by squeezing a whole number of bytes and taking the requested bits.
+            const outBits = t.ip.outLen === undefined ? 0 : t.ip.outLen % 8;
+            if (outBits && !(isStream && t.ip.md && !t.ip.tuple)) continue;
             const opts = {
               personalization: t.ip.customization ? utf8ToBytes(t.ip.customization) : undefined,
               NISTfn: t.ip.functionName,
               // Fixed-output hash vectors omit outLen, so avoid passing NaN through.
-              dkLen: t.ip.outLen === undefined ? undefined : t.ip.outLen / 8,
+              dkLen: t.ip.outLen === undefined ? undefined : Math.ceil(t.ip.outLen / 8),
               blockLen: t.ip.blockSize,
             };
             const fn = info.ip.xof ? xof : lib;
@@ -254,10 +278,10 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
               const msg = t.ip.tuple ? t.ip.tuple.map(hexToBytes) : hexToBytes(t.ip.msg);
               const res = mt(info.ip, msg, fn, opts);
               const exp = t.ip.resultsArray.map((i) => hexToBytes(i.md));
-              eql(res, exp);
+              check(res, exp);
             } else if (t.ip.tuple) {
               const msg = t.ip.tuple.map(hexToBytes);
-              eql(fn(msg, opts), hexToBytes(t.ip.md));
+              check(fn(msg, opts), hexToBytes(t.ip.md));
             } else if (t.ip.largeMsg) {
               // expansionTechnique
               // This can be like 17gb, so we cannot do this in non-stream mode
@@ -270,15 +294,22 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
                 h.update(c.subarray(0, take));
                 left -= take;
               }
-              eql(h.digest(), hexToBytes(t.ip.md));
+              check(h.digest(), hexToBytes(t.ip.md));
             } else if (t.ip.md) {
               const msg = hexToBytes(t.ip.msg);
-              eql(fn(msg, opts), hexToBytes(t.ip.md));
+              const got = fn(msg, opts);
+              const expected = hexToBytes(t.ip.md);
+              if (outBits) {
+                const leftAligned = !name.startsWith('SHAKE-');
+                check(prefix(got, t.ip.outLen), prefix(expected, t.ip.outLen, leftAligned));
+              } else check(got, expected);
             } else {
               throw new Error('unexpected');
             }
           }
         }
+        // The slow suite only runs LDT groups, which most algorithms do not have.
+        if (!isSlow && ran === 0) throw new Error(`${name}: no ACVP vectors were executed`);
       });
     }
     // MAC and PBKDF vectors have no LDT groups and are already run by normal CI.
@@ -288,16 +319,19 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
       if (!lib) continue;
       it(name, () => {
         const groups = loadACVP(vector);
-        if (groups.some(({ info }) => info.ip.xof && !xof)) return;
+        // Count executed vectors: every skip below is silent, so an all-skipped loop must fail.
+        let ran = 0;
         for (const { info, tests } of groups) {
+          // Optional XOF entrypoints are not available on every platform.
+          if (info.ip.xof && !xof) continue;
           for (const t of tests) {
-            // skip bit level stuff
+            // skip bit level input
             if (t.ip.msgLen && t.ip.msgLen % 8) continue;
-            if (t.ip.macLen && t.ip.macLen % 8) continue;
             if (t.ip.keyLen && t.ip.keyLen % 8) continue;
-            // This library exposes MAC generation, not verification, so negative verification
-            // vectors cannot be exercised here.
-            if (t.ip.testPassed === false) continue;
+            // Bit-length MAC: fixed-length KMAC encodes L, so only KMACXOF (a prefix stream) can be
+            // checked by truncating the byte output.
+            const macBits = t.ip.macLen % 8;
+            if (macBits && !info.ip.xof) continue;
             const msg = hexToBytes(t.ip.msg);
             const key = hexToBytes(t.ip.key);
             const fn = info.ip.xof ? xof : lib;
@@ -308,12 +342,19 @@ function run(variant: string, platform: any, isSlow = false, { describe, it } = 
                   ? utf8ToBytes(t.ip.customization)
                   : undefined,
               NISTfn: t.ip.functionName,
-              dkLen: t.ip.macLen / 8,
+              dkLen: Math.ceil(t.ip.macLen / 8),
             };
             const res = hash ? fn(hash, key, msg, opts) : fn(key, msg, opts);
-            eql(res.subarray(0, t.ip.macLen / 8), hexToBytes(t.ip.mac));
+            const got = prefix(res, t.ip.macLen);
+            const exp = prefix(hexToBytes(t.ip.mac), t.ip.macLen, true);
+            // This library exposes MAC generation, not verification: a negative vector passes
+            // when the generated MAC differs from the vector's wrong one.
+            if (t.ip.testPassed === false) eql(bytesToHex(got) === bytesToHex(exp), false);
+            else eql(got, exp);
+            ran++;
           }
         }
+        if (ran === 0) throw new Error(`${name}: no ACVP vectors were executed`);
       });
     }
     it('pbkdf2', () => {
